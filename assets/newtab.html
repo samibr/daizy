@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>New Tab</title>
+<style>
+    body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #14151c;
+        color: #e9eaf2;
+        font-family: system-ui, -apple-system, sans-serif;
+    }
+    .wrap { width: min(720px, 92vw); text-align: center; }
+    .brand {
+        font-size: 56px;
+        font-weight: 800;
+        letter-spacing: 8px;
+        text-transform: uppercase;
+        margin: 0 0 28px;
+        color: #e9eaf2;
+    }
+    .brand span { color: {{ACCENT}}; }
+    form { display: flex; gap: 10px; }
+    input {
+        flex: 1;
+        padding: 16px 18px;
+        border-radius: 14px;
+        border: 1px solid #343849;
+        background: #262936;
+        color: #f2f3fa;
+        font-size: 16px;
+        outline: none;
+    }
+    input:focus { border-color: {{ACCENT}}; }
+    button {
+        padding: 16px 22px;
+        border-radius: 14px;
+        border: 0;
+        background: {{ACCENT}};
+        color: white;
+        font-size: 15px;
+        font-weight: 700;
+        cursor: pointer;
+    }
+    .hint { margin-top: 18px; color: #8b8fa3; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+    <h1 class="brand">{{BRAND_HEAD}}<span>{{BRAND_TAIL}}</span></h1>
+    <form action="{{SEARCH_URL}}" method="get">
+        <input name="q" type="text" placeholder="Search the web..." autofocus>
+        <button type="submit">Search</button>
+    </form>
+    <div class="hint">Type a search or enter a URL in the address bar.</div>
+</div>
+</body>
+</html>

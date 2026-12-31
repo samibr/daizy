@@ -14,6 +14,15 @@ packaging/
 # Tool metadata
 .freebuff/
 
+# Local notes
+feedback.md
+
+# AppImage build files (local only)
+appimage/
+
+# Local CEF distribution
+cef/
+
 # Local/runtime/editor noise
 .DS_Store
 *.swp

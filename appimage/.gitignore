@@ -1,6 +1,0 @@
-*
-!.gitignore
-!README.md
-!build-appimage.sh
-!assets/
-!assets/**

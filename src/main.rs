@@ -358,6 +358,20 @@ html.daizy-light {
 /// way on every site. Taken from the old Daizy browser and adapted to Chromium.
 const SHIELD_JS: &str = r#"
 (() => {
+  // YouTube's player and its integrity check must see the native browser
+  // values. Any scripted override (even a matching one) is easy to detect and
+  // makes YouTube refuse to serve captions.
+  try {
+    let h = '';
+    try { h = new URL(window.origin).hostname.toLowerCase(); } catch(e) {}
+    if (!h) h = (location.hostname || '').toLowerCase();
+    if (['youtube.com','youtube-nocookie.com'].some(d => h === d || h.endsWith('.' + d))) return;
+    // Don't apply or lock the shield on blank/internal documents. Their host
+    // is unknown at context creation, and locking here would stick for the
+    // real navigation (including YouTube), breaking captions.
+    const proto = String(location.protocol || '').toLowerCase();
+    if (proto === 'about:' || proto === 'chrome-extension:' || (!h && proto !== 'file:')) return;
+  } catch(e) {}
   // The shield is also injected from the load handlers; run it once per
   // JavaScript context so wrappers and domain farbling are never stacked.
   try {
@@ -367,14 +381,6 @@ const SHIELD_JS: &str = r#"
   const def = (obj, prop, get) => { try { Object.defineProperty(obj, prop, { get, configurable: true }); } catch(e) {} };
   const NavProto = (window.Navigator && window.Navigator.prototype) || navigator;
   const defNav = (prop, get) => def(NavProto, prop, get);
-  // Sign-in and captcha hosts keep the real WebKit identity: the spoofed
-  // Chrome userAgentData on a WebKit engine is a bot signal that makes
-  // Google and AWS WAF refuse the flow. Only webdriver stays hidden.
-  const authHost = (() => { try {
-    const h = location.hostname || '';
-    return ['deepseek.com','accounts.google.com','google.com','googleusercontent.com','gstatic.com','recaptcha.net','hcaptcha.com','challenges.cloudflare.com','awswaf.com'].some(d => h === d || h.endsWith('.' + d));
-  } catch(e) { return false; } })();
-  if (authHost) { defNav('webdriver', () => false); return; }
 
   // Per-registrable-domain seed. Used for Tor-style farbling (stable within a
   // site, different between sites) and for small per-site variations in the
@@ -461,6 +467,7 @@ const SHIELD_JS: &str = r#"
   defNav('plugins', () => plugins);
   defNav('mimeTypes', () => mimeTypes);
   defNav('pdfViewerEnabled', () => true);
+
   // Fixed, common battery state instead of rejecting (a rejection is itself a
   // stable tell and differs from Chrome when the API is present).
   try {
@@ -693,13 +700,9 @@ const SHIELD_JS: &str = r#"
   try {
     def(window, 'chrome', () => ({ runtime: {}, loadTimes: function(){ return {}; }, csi: function(){ return {}; }, app: { isInstalled: false, getDetails: function(){ return null; }, getIsInstalled: function(){ return false; }, runningState: function(){ return 'cannot_run'; }, installState: function(){ return 'not_installed'; } } }));
   } catch(e) {}
-  try {
-    const MDP = window.MediaDevices && window.MediaDevices.prototype;
-    if (MDP) {
-      MDP.enumerateDevices = () => Promise.resolve([]);
-      MDP.getUserMedia = () => Promise.reject(new Error('denied'));
-    }
-  } catch(e) {}
+  // Camera and microphone are not masked here: sites must reach the real
+  // getUserMedia so the CEF permission handler can ask the user, and the
+  // device list stays real so sites detect available hardware correctly.
 })();
 "#;
 
@@ -736,6 +739,7 @@ fn site_key(url: &str) -> Option<String> {
 /// its subdomains, except when the page is on the same site: a site may load
 /// its own files.
 fn is_blocked(url: &str, source_url: &str) -> bool {
+    if std::env::var("DAIZY_NO_BLOCK").is_ok() { return false; }
     let Some(host) = url_host(url) else { return false };
     if let Some(page) = url_host(source_url) {
         if site_of(&page) == site_of(&host) {
@@ -963,6 +967,16 @@ fn is_signin_host(url: &str) -> bool {
         "awswaf.com",
     ];
     HOSTS.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// True for YouTube hosts. The page must see the native browser values (no
+/// script overrides) and the native client hints, or its integrity check fails
+/// and YouTube returns empty captions.
+fn is_youtube_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    ["youtube.com", "youtube-nocookie.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 /// True for local addresses that must stay on plain HTTP.
@@ -1386,14 +1400,76 @@ fn about_url() -> &'static str {
     })
 }
 
+fn fingerprint_conf_path() -> PathBuf {
+    glib::user_config_dir().join("daizy").join("fingerprint.conf")
+}
+
+/// (force_utc_timezone, spoof_language, spoof_ua). Defaults keep previous privacy behavior.
+fn load_fingerprint_conf() -> (bool, bool, bool) {
+    let mut force_utc = true;
+    let mut spoof_language = true;
+    let mut spoof_ua = true;
+    if let Ok(text) = std::fs::read_to_string(fingerprint_conf_path()) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("force_utc=") {
+                let v = v.trim().to_ascii_lowercase();
+                force_utc = !(v == "0" || v == "false" || v == "no");
+            } else if let Some(v) = line.strip_prefix("spoof_language=") {
+                let v = v.trim().to_ascii_lowercase();
+                spoof_language = !(v == "0" || v == "false" || v == "no");
+            } else if let Some(v) = line.strip_prefix("spoof_ua=") {
+                let v = v.trim().to_ascii_lowercase();
+                spoof_ua = !(v == "0" || v == "false" || v == "no");
+            }
+        }
+    }
+    (force_utc, spoof_language, spoof_ua)
+}
+
+fn save_fingerprint_conf(force_utc: bool, spoof_language: bool, spoof_ua: bool) {
+    let path = fingerprint_conf_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = format!(
+        "force_utc={}\nspoof_language={}\nspoof_ua={}\n",
+        if force_utc { "1" } else { "0" },
+        if spoof_language { "1" } else { "0" },
+        if spoof_ua { "1" } else { "0" }
+    );
+    let _ = std::fs::write(path, text);
+}
+
 /// The fingerprint script with the user's page language in it, so the browser
 /// never says one language to a page and sends another to the site.
 fn shield_js() -> String {
-    let code = preferred_language();
-    let short = code.split_once('-').map(|(s, _)| s.to_string()).unwrap_or_else(|| code.clone());
-    SHIELD_JS
-        .replace("['en-US', 'en']", &format!("['{code}', '{short}']"))
-        .replace("() => 'en-US'", &format!("() => '{code}'"))
+    if std::env::var("DAIZY_NO_SHIELD").is_ok() { return String::new(); }
+    let (_force_utc, spoof_language, spoof_ua) = load_fingerprint_conf();
+    let mut js = SHIELD_JS.to_string();
+    if spoof_language {
+        let code = preferred_language();
+        let short = code.split_once('-').map(|(s, _)| s.to_string()).unwrap_or_else(|| code.clone());
+        js = js
+            .replace("['en-US', 'en']", &format!("['{code}', '{short}']"))
+            .replace("() => 'en-US'", &format!("() => '{code}'"));
+    } else {
+        // Keep native language: remove the spoof lines so JS and HTTP both use
+        // the browser's real language.
+        js = js
+            .replace("defNav('language', () => 'en-US');", "/* language: native */")
+            .replace("defNav('languages', () => ['en-US', 'en']);", "/* languages: native */");
+    }
+    if !spoof_ua {
+        // Keep native UA/client-hints signals to avoid bot/PO-token mismatches.
+        js = js
+            .replace("defNav('userAgentData', () => uaData);", "/* userAgentData: native */")
+            .replace("defNav('userAgent', () => 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36');", "/* userAgent: native */")
+            .replace("defNav('appVersion', () => '5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36');", "/* appVersion: native */")
+            .replace("defNav('vendor', () => 'Google Inc.');", "/* vendor: native */")
+            .replace("defNav('productSub', () => '20030107');", "/* productSub: native */");
+    }
+    js
 }
 fn language_path() -> PathBuf {
     glib::user_config_dir().join("daizy").join("language.conf")
@@ -1538,14 +1614,27 @@ fn print_active(state: &SharedState) {
     }
 }
 
+/// A fresh cache root for one extra window. CEF allows one browser process
+/// per cache directory, so each window needs its own root. The pid alone is
+/// not enough: two windows opened from the same window share that pid.
+fn new_window_root() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    glib::user_cache_dir()
+        .join(BRAND.to_lowercase())
+        .join(format!("window-{}-{}-{}", std::process::id(), seq, nanos))
+}
+
 /// A second window is a second Daizy process. CEF allows one browser process
 /// per cache directory, so the new process gets its own in-memory store root
 /// and no disk cache. Cookies from this window are not in the new one.
 fn open_new_window(url: &str) {
     let Ok(exe) = std::env::current_exe() else { return };
-    let root = glib::user_cache_dir()
-        .join(BRAND.to_lowercase())
-        .join(format!("window-{}", std::process::id()));
+    let root = new_window_root();
     let _ = std::fs::create_dir_all(&root);
     let result = std::process::Command::new(exe)
         .arg(url)
@@ -1688,6 +1777,8 @@ wrap_render_process_handler! {
             _context: Option<&mut V8Context>,
         ) {
             if let Some(frame) = frame {
+                let url = CefString::from(&frame.url()).to_string();
+                if url_host(&url).is_some_and(|h| is_youtube_host(&h)) { return; }
                 let script = shield_js();
                 frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
             }
@@ -1756,7 +1847,7 @@ fn keys_conf_path() -> PathBuf {
 
 const DEFAULT_KEYS_CONF: &str = "# Two-letter jump keys. One key per line:\n\
 #   go = https://example.com\n\
-# Press Ctrl+K, or : in the page, to open the jump list.\n\
+# Press Ctrl+K to open the jump list.\n\
 # Type the two letters there to open the site in a new tab.\n\
 # Lines that start with # are comments. Daizy reads this file each time\n\
 # the list opens, so a new key works at once.\n\
@@ -2489,6 +2580,47 @@ fn show_privacy_dialog(window: &gtk::Window, state: &SharedState) {
     hint.set_line_wrap(true);
     hint.style_context().add_class("dim-label");
     vbox.pack_start(&hint, false, false, 0);
+
+    vbox.pack_start(&gtk::Separator::new(gtk::Orientation::Horizontal), false, false, 0);
+    let fp_head = gtk::Label::new(Some("Fingerprint privacy"));
+    fp_head.set_xalign(0.0);
+    vbox.pack_start(&fp_head, false, false, 0);
+    let (force_utc, spoof_language, spoof_ua) = load_fingerprint_conf();
+    let utc_toggle = gtk::CheckButton::with_label("Force UTC timezone (hide local timezone)");
+    utc_toggle.set_active(force_utc);
+    let lang_toggle = gtk::CheckButton::with_label("Spoof page/Accept-Language to selected language");
+    lang_toggle.set_active(spoof_language);
+    let ua_toggle = gtk::CheckButton::with_label("Spoof User-Agent / client hints (may break some sites)");
+    ua_toggle.set_active(spoof_ua);
+    vbox.pack_start(&utc_toggle, false, false, 0);
+    vbox.pack_start(&lang_toggle, false, false, 0);
+    vbox.pack_start(&ua_toggle, false, false, 0);
+    let fp_note = gtk::Label::new(Some("Saved immediately. Timezone/UA changes apply after restart; language applies on next page load. If a site breaks (e.g. YouTube captions), try turning these off."));
+    fp_note.set_xalign(0.0);
+    fp_note.set_line_wrap(true);
+    fp_note.style_context().add_class("dim-label");
+    vbox.pack_start(&fp_note, false, false, 0);
+
+    {
+        let utc_toggle_c = utc_toggle.clone();
+        let lang_toggle_c = lang_toggle.clone();
+        let ua_toggle_c = ua_toggle.clone();
+        utc_toggle.connect_toggled(move |_| {
+            save_fingerprint_conf(utc_toggle_c.is_active(), lang_toggle_c.is_active(), ua_toggle_c.is_active());
+        });
+        let utc_toggle_c = utc_toggle.clone();
+        let lang_toggle_c = lang_toggle.clone();
+        let ua_toggle_c = ua_toggle.clone();
+        lang_toggle.connect_toggled(move |_| {
+            save_fingerprint_conf(utc_toggle_c.is_active(), lang_toggle_c.is_active(), ua_toggle_c.is_active());
+        });
+        let utc_toggle_c = utc_toggle.clone();
+        let lang_toggle_c = lang_toggle.clone();
+        let ua_toggle_c = ua_toggle.clone();
+        ua_toggle.connect_toggled(move |_| {
+            save_fingerprint_conf(utc_toggle_c.is_active(), lang_toggle_c.is_active(), ua_toggle_c.is_active());
+        });
+    }
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let close = gtk::Button::with_label("Close");
@@ -3777,7 +3909,10 @@ fn show_keepass_dialog(window: &gtk::Window, tx: &UiSender) {
 /// frame.
 fn add_page_scripts(frame: Option<&mut Frame>) {
     let Some(frame) = frame else { return };
-    frame.execute_java_script(Some(&CefString::from(shield_js().as_str())), None, 0);
+    let url = CefString::from(&frame.url()).to_string();
+    if !url_host(&url).is_some_and(|h| is_youtube_host(&h)) {
+        frame.execute_java_script(Some(&CefString::from(shield_js().as_str())), None, 0);
+    }
     if frame.is_main() != 0 {
         let on = DARK_ON.load(Ordering::Relaxed);
         let script = dark_script(on);
@@ -4171,16 +4306,6 @@ wrap_keyboard_handler! {
                 let _ = self.tx.send(UiEvent::CloseFind);
                 return 1;
             }
-            // `:` opens the jump list, as in the old browser.
-            if !ctrl
-                && (event.windows_key_code == ':' as c_int || event.character as u32 == ':' as u32)
-            {
-                if let Some(shortcut) = is_keyboard_shortcut {
-                    *shortcut = 1;
-                }
-                let _ = self.tx.send(UiEvent::OpenJump);
-                return 1;
-            }
             if !ctrl {
                 return 0;
             }
@@ -4369,25 +4494,44 @@ wrap_resource_request_handler! {
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
             let Some(request) = request else { return ReturnValue::CONTINUE };
-            // Keep the HTTP client hints in lockstep with the user agent and
-            // navigator.userAgentData; otherwise the mismatch itself is a
-            // strong fingerprint (and a bot signal).
-            request.set_header_by_name(
-                Some(&CefString::from("sec-ch-ua")),
-                Some(&CefString::from(SEC_CH_UA)),
-                1,
-            );
-            request.set_header_by_name(
-                Some(&CefString::from("sec-ch-ua-mobile")),
-                Some(&CefString::from("?0")),
-                1,
-            );
-            request.set_header_by_name(
-                Some(&CefString::from("sec-ch-ua-platform")),
-                Some(&CefString::from("\"Linux\"")),
-                1,
-            );
-            let url = CefString::from(&request.url()).to_string();
+            let request_url = CefString::from(&request.url()).to_string();
+            // Keep the HTTP client hints and Accept-Language in lockstep with the
+            // user agent and navigator values; otherwise the mismatch is a strong
+            // fingerprint (and a bot signal). YouTube pages get the native values,
+            // because their shield is off and their integrity check expects the
+            // native browser values. (Any scripted override on YouTube makes it
+            // refuse to serve captions.)
+            if !url_host(&request_url).is_some_and(|h| is_youtube_host(&h)) {
+                let (_force_utc, spoof_language, spoof_ua) = load_fingerprint_conf();
+                if spoof_ua && std::env::var("DAIZY_REAL_UA").is_err() {
+                    request.set_header_by_name(
+                        Some(&CefString::from("sec-ch-ua")),
+                        Some(&CefString::from(SEC_CH_UA)),
+                        1,
+                    );
+                    request.set_header_by_name(
+                        Some(&CefString::from("sec-ch-ua-mobile")),
+                        Some(&CefString::from("?0")),
+                        1,
+                    );
+                    request.set_header_by_name(
+                        Some(&CefString::from("sec-ch-ua-platform")),
+                        Some(&CefString::from("\"Linux\"")),
+                        1,
+                    );
+                }
+                if spoof_language {
+                    request.set_header_by_name(
+                        Some(&CefString::from("Accept-Language")),
+                        Some(&CefString::from(accept_language(&preferred_language()).as_str())),
+                        1,
+                    );
+                }
+            }
+            let url = request_url;
+            if url.contains("timedtext") || url.contains("/api/caption") {
+                dbg(format!("caption request: {url}"));
+            }
             // HTTPS-Only: turn plain HTTP requests into HTTPS, except local hosts.
             if url.starts_with("http://") {
                 if let Some(host) = url_host(&url) {
@@ -6307,8 +6451,12 @@ fn daizy_icon_pixbuf() -> Option<gtk::gdk_pixbuf::Pixbuf> {
 
 fn main() {
     DEBUG.store(std::env::var("DAIZY_DEBUG").is_ok(), Ordering::Relaxed);
+    let (force_utc, _spoof_language, _spoof_ua) = load_fingerprint_conf();
     // One time zone for every user, so the OS does not leak the real one.
-    unsafe { std::env::set_var("TZ", "UTC") };
+    // Can be disabled in ~/.config/daizy/fingerprint.conf (force_utc=0).
+    if force_utc {
+        unsafe { std::env::set_var("TZ", "UTC") };
+    }
     load_search();
     load_allowed_sites();
     VERTICAL_TABS.store(load_tabs_mode(), Ordering::Relaxed);
@@ -6330,14 +6478,17 @@ fn main() {
     }
 
     let mut settings = Settings::default();
-    settings.user_agent_product = CefString::from(BRAND);
-    // The same user agent for every user: it makes the browser less unique.
-    settings.user_agent = CefString::from(USER_AGENT);
+    let (_force_utc, _spoof_language, spoof_ua) = load_fingerprint_conf();
+    if spoof_ua && std::env::var("DAIZY_REAL_UA").is_err() {
+        settings.user_agent_product = CefString::from(BRAND);
+        // The same user agent for every user: it makes the browser less unique.
+        settings.user_agent = CefString::from(USER_AGENT);
+    }
     settings.log_severity = LogSeverity::WARNING;
-    // The language sites see (Accept-Language). It matches the language in the
-    // fingerprint shield, so both always agree.
-    settings.accept_language_list =
-        CefString::from(accept_language(&preferred_language()).as_str());
+    // Accept-Language is set per request in on_before_resource_load so that
+    // non-YouTube pages match the fingerprint shield language, while YouTube
+    // keeps the browser's native value (its integrity check rejects scripted
+    // overrides and will not serve captions on a mismatch).
     // A new window is a second process: CEF allows one process per cache
     // directory, so it gets its own root and no disk cache. Also treat a launch
     // while another Daizy is already running as a second window, instead of
@@ -6346,9 +6497,7 @@ fn main() {
     if window_root.is_none() {
         let cache_dir = glib::user_cache_dir().join(BRAND.to_lowercase()).join("cef");
         if running_browser_pid(&cache_dir).is_some() {
-            let root = glib::user_cache_dir()
-                .join(BRAND.to_lowercase())
-                .join(format!("window-{}", std::process::id()));
+            let root = new_window_root();
             let _ = std::fs::create_dir_all(&root);
             dbg(format!("another Daizy is running; using {}", root.display()));
             unsafe { std::env::set_var("DAIZY_WINDOW_ROOT", &root) };
@@ -6557,7 +6706,14 @@ fn main() {
                 }
                 UiEvent::FaviconUrl { tab, url } => {
                     // Fetch the favicon and store it for the collapsed tab icon.
-                    if let Some(host) = browser_host(state.borrow().tabs.iter().find(|t| t.id == tab).unwrap()) {
+                    // The tab may be closed already: CEF callbacks are async.
+                    let host = state
+                        .borrow()
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab)
+                        .and_then(browser_host);
+                    if let Some(host) = host {
                         let tx = tx2.clone();
                         let mut cb = FaviconImageCallback::new(tab, tx);
                         host.download_image(Some(&cef::CefString::from(url.as_str())), 1, 0, 0, Some(&mut cb));

@@ -4503,7 +4503,7 @@ wrap_resource_request_handler! {
             // refuse to serve captions.)
             if !url_host(&request_url).is_some_and(|h| is_youtube_host(&h)) {
                 let (_force_utc, spoof_language, spoof_ua) = load_fingerprint_conf();
-                if spoof_ua && std::env::var("DAIZY_REAL_UA").is_err() {
+                if spoof_ua {
                     request.set_header_by_name(
                         Some(&CefString::from("sec-ch-ua")),
                         Some(&CefString::from(SEC_CH_UA)),
@@ -6450,6 +6450,10 @@ fn daizy_icon_pixbuf() -> Option<gtk::gdk_pixbuf::Pixbuf> {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("daizy-browser {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     DEBUG.store(std::env::var("DAIZY_DEBUG").is_ok(), Ordering::Relaxed);
     let (force_utc, _spoof_language, _spoof_ua) = load_fingerprint_conf();
     // One time zone for every user, so the OS does not leak the real one.
@@ -6478,12 +6482,11 @@ fn main() {
     }
 
     let mut settings = Settings::default();
-    let (_force_utc, _spoof_language, spoof_ua) = load_fingerprint_conf();
-    if spoof_ua && std::env::var("DAIZY_REAL_UA").is_err() {
-        settings.user_agent_product = CefString::from(BRAND);
-        // The same user agent for every user: it makes the browser less unique.
-        settings.user_agent = CefString::from(USER_AGENT);
-    }
+    settings.user_agent_product = CefString::from(BRAND);
+    // Always present a normal Chrome user agent. CEF's default UA contains
+    // "CEF/..." and Google sign-in rejects the browser as insecure.
+    // The spoof_ua toggle only controls client-hint/JS spoofing overrides.
+    settings.user_agent = CefString::from(USER_AGENT);
     settings.log_severity = LogSeverity::WARNING;
     // Accept-Language is set per request in on_before_resource_load so that
     // non-YouTube pages match the fingerprint shield language, while YouTube

@@ -358,14 +358,21 @@ html.daizy-light {
 /// way on every site. Taken from the old Daizy browser and adapted to Chromium.
 const SHIELD_JS: &str = r#"
 (() => {
-  // YouTube's player and its integrity check must see the native browser
-  // values. Any scripted override (even a matching one) is easy to detect and
-  // makes YouTube refuse to serve captions.
+  // YouTube's player/integrity check and sign-in/captcha flows must see the
+  // native browser values. Any scripted override (even a matching one) is easy
+  // to detect: YouTube refuses captions and Google rejects sign-in as an
+  // insecure browser. Keep this list in sync with is_youtube_host and
+  // is_signin_host in Rust.
   try {
     let h = '';
     try { h = new URL(window.origin).hostname.toLowerCase(); } catch(e) {}
     if (!h) h = (location.hostname || '').toLowerCase();
-    if (['youtube.com','youtube-nocookie.com'].some(d => h === d || h.endsWith('.' + d))) return;
+    const nativeHosts = [
+      'youtube.com','youtube-nocookie.com',
+      'accounts.google.com','google.com','googleusercontent.com','gstatic.com',
+      'recaptcha.net','hcaptcha.com','challenges.cloudflare.com','awswaf.com'
+    ];
+    if (nativeHosts.some(d => h === d || h.endsWith('.' + d))) return;
     // Don't apply or lock the shield on blank/internal documents. Their host
     // is unknown at context creation, and locking here would stick for the
     // real navigation (including YouTube), breaking captions.
@@ -979,6 +986,17 @@ fn is_youtube_host(host: &str) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+/// Hosts that must see the browser's native, self-consistent values: no
+/// fingerprint shield and no header overrides. Scripted overrides on Google
+/// sign-in and captcha/OAuth hosts make Google reject the flow with "This
+/// browser or app may not be secure" (and WAFs flag the browser).
+fn uses_native_identity(url: &str) -> bool {
+    if is_signin_host(url) {
+        return true;
+    }
+    url_host(url).is_some_and(|h| is_youtube_host(&h))
+}
+
 /// True for local addresses that must stay on plain HTTP.
 fn is_local_host(host: &str) -> bool {
     host == "localhost"
@@ -1463,11 +1481,11 @@ fn shield_js() -> String {
     if !spoof_ua {
         // Keep native UA/client-hints signals to avoid bot/PO-token mismatches.
         js = js
-            .replace("defNav('userAgentData', () => uaData);", "/* userAgentData: native */")
-            .replace("defNav('userAgent', () => 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36');", "/* userAgent: native */")
-            .replace("defNav('appVersion', () => '5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36');", "/* appVersion: native */")
-            .replace("defNav('vendor', () => 'Google Inc.');", "/* vendor: native */")
-            .replace("defNav('productSub', () => '20030107');", "/* productSub: native */");
+            .replace(
+                "try { def(NavProto, 'userAgentData', () => uaData); } catch(e) {}",
+                "/* userAgentData: native */",
+            )
+            .replace("defNav('vendor', () => 'Google Inc.');", "/* vendor: native */");
     }
     js
 }
@@ -1778,7 +1796,7 @@ wrap_render_process_handler! {
         ) {
             if let Some(frame) = frame {
                 let url = CefString::from(&frame.url()).to_string();
-                if url_host(&url).is_some_and(|h| is_youtube_host(&h)) { return; }
+                if uses_native_identity(&url) { return; }
                 let script = shield_js();
                 frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
             }
@@ -3910,7 +3928,7 @@ fn show_keepass_dialog(window: &gtk::Window, tx: &UiSender) {
 fn add_page_scripts(frame: Option<&mut Frame>) {
     let Some(frame) = frame else { return };
     let url = CefString::from(&frame.url()).to_string();
-    if !url_host(&url).is_some_and(|h| is_youtube_host(&h)) {
+    if !uses_native_identity(&url) {
         frame.execute_java_script(Some(&CefString::from(shield_js().as_str())), None, 0);
     }
     if frame.is_main() != 0 {
@@ -4497,11 +4515,10 @@ wrap_resource_request_handler! {
             let request_url = CefString::from(&request.url()).to_string();
             // Keep the HTTP client hints and Accept-Language in lockstep with the
             // user agent and navigator values; otherwise the mismatch is a strong
-            // fingerprint (and a bot signal). YouTube pages get the native values,
-            // because their shield is off and their integrity check expects the
-            // native browser values. (Any scripted override on YouTube makes it
-            // refuse to serve captions.)
-            if !url_host(&request_url).is_some_and(|h| is_youtube_host(&h)) {
+            // fingerprint (and a bot signal). YouTube and sign-in/captcha pages
+            // get the native values, because their shield is off and both their
+            // integrity checks and Google's sign-in flow expect native values.
+            if !uses_native_identity(&request_url) {
                 let (_force_utc, spoof_language, spoof_ua) = load_fingerprint_conf();
                 if spoof_ua {
                     request.set_header_by_name(
@@ -7475,6 +7492,17 @@ mod tests {
         assert_eq!(site_key("https://user2.github.io/x").as_deref(), Some("user2.github.io"));
         assert_eq!(site_key("https://127.0.0.1:8080/").as_deref(), Some("127.0.0.1"));
         assert_eq!(site_key("about:blank"), None);
+    }
+
+    #[test]
+    fn native_identity_for_youtube_and_signin_hosts() {
+        assert!(uses_native_identity("https://www.youtube.com/watch?v=x"));
+        assert!(uses_native_identity("https://accounts.google.com/ServiceLogin"));
+        assert!(uses_native_identity("https://consent.google.com/"));
+        assert!(uses_native_identity("https://www.gstatic.com/x.js"));
+        assert!(uses_native_identity("https://challenges.cloudflare.com/turnstile"));
+        assert!(!uses_native_identity("https://example.com/"));
+        assert!(!uses_native_identity("data:text/html,hi"));
     }
 
     #[test]
